@@ -525,7 +525,9 @@ struct switchtec_dev {
 	int mrpc_busy;
 	struct work_struct mrpc_work;
 	struct delayed_work mrpc_timeout;
+	int mrpc_timeout_retries;
 	bool alive;
+	bool is_cascaded;
 
 	wait_queue_head_t event_wq;
 	atomic_t event_cnt;

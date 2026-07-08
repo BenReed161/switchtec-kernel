@@ -78,13 +78,6 @@ struct switchtec_user {
 	int event_cnt;
 };
 
-static int check_access(struct switchtec_dev *stdev)
-{
-	u32 device = ioread32(&stdev->mmio_sys_info->device_id);
-
-	return stdev->pdev->device == device;
-}
-
 static struct switchtec_user *stuser_create(struct switchtec_dev *stdev)
 {
 	struct switchtec_user *stuser;
@@ -174,6 +167,7 @@ static void mrpc_cmd_submit(struct switchtec_dev *stdev)
 
 	stuser_set_state(stuser, MRPC_RUNNING);
 	stdev->mrpc_busy = 1;
+	stdev->mrpc_timeout_retries = 0;
 	memcpy_toio(&stdev->mmio_mrpc->input_data,
 		    stuser->data, stuser->data_len);
 	flush_wc_buf(stdev);
@@ -234,6 +228,17 @@ static void mrpc_complete_cmd(struct switchtec_dev *stdev)
 	if (stuser->status == SWITCHTEC_MRPC_STATUS_INPROGRESS)
 		return;
 
+	/*
+	 * For cascaded devices, a GAS read returning ~0 is a transient
+	 * PCIe failure, not a real status. Treat it like INPROGRESS and
+	 * let the timeout work retry later.
+	 */
+	if (stuser->status == 0xFFFFFFFF && stdev->is_cascaded) {
+		schedule_delayed_work(&stdev->mrpc_timeout,
+				      msecs_to_jiffies(500));
+		return;
+	}
+
 	stuser_set_state(stuser, MRPC_DONE);
 	stuser->return_code = 0;
 
@@ -293,6 +298,7 @@ static void mrpc_timeout_work(struct work_struct *work)
 {
 	struct switchtec_dev *stdev;
 	u32 status;
+	int max_retries;
 
 	stdev = container_of(work, struct switchtec_dev, mrpc_timeout.work);
 
@@ -300,21 +306,37 @@ static void mrpc_timeout_work(struct work_struct *work)
 
 	mutex_lock(&stdev->mrpc_mutex);
 
-	if (!check_access(stdev)) {
-		mrpc_error_complete_cmd(stdev);
-		goto out;
-	}
-
 	if (stdev->dma_mrpc)
 		status = stdev->dma_mrpc->status;
 	else
 		status = ioread32(&stdev->mmio_mrpc->status);
+
 	if (status == SWITCHTEC_MRPC_STATUS_INPROGRESS) {
+		stdev->mrpc_timeout_retries = 0;
 		schedule_delayed_work(&stdev->mrpc_timeout,
 				      msecs_to_jiffies(500));
 		goto out;
 	}
 
+	/*
+	 * A status of ~0 typically means a PCIe read failed (completion
+	 * timeout). For cascaded devices where GAS reads traverse an
+	 * intermediate switch, transient failures occur during heavy
+	 * firmware operations like flash programming. Allow multiple
+	 * consecutive timer ticks of failure before giving up.
+	 */
+	if (status == 0xFFFFFFFF) {
+		max_retries = stdev->is_cascaded ? 60 : 0;
+		if (stdev->mrpc_timeout_retries++ < max_retries) {
+			schedule_delayed_work(&stdev->mrpc_timeout,
+					      msecs_to_jiffies(500));
+			goto out;
+		}
+		mrpc_error_complete_cmd(stdev);
+		goto out;
+	}
+
+	stdev->mrpc_timeout_retries = 0;
 	mrpc_complete_cmd(stdev);
 out:
 	mutex_unlock(&stdev->mrpc_mutex);
@@ -1639,10 +1661,12 @@ static int switchtec_init_pci(struct switchtec_dev *stdev,
 
 	pci_set_drvdata(pdev, stdev);
 
+	stdev->is_cascaded = is_cascaded(pdev);
+
 	if (!use_dma_mrpc)
 		return 0;
 
-	if (is_cascaded(pdev))
+	if (stdev->is_cascaded)
 		return 0;
 
 	if (!ioread32(&stdev->mmio_mrpc->dma_ver))
